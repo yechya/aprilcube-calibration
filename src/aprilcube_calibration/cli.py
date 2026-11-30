@@ -17,6 +17,16 @@ def main():
     detect = commands.add_parser("detect", help="detect AprilCube corners in a saved RGB image")
     for key in ("image", "camera", "output"):
         detect.add_argument("--" + key, required=True, type=Path)
+    bindings = commands.add_parser("bindings", help="inspect the wrist URDF chains and their shared world frame")
+    bindings.add_argument("--urdf", required=True, type=Path)
+    for arm in ("left", "right"):
+        bindings.add_argument(f"--{arm}-mount", required=True)
+    check = commands.add_parser("check", help="report readiness of a complete capture without fitting")
+    check.add_argument("--run", required=True, type=Path)
+    check.add_argument("--purpose", choices=("fit", "verify"), default="fit")
+    pipeline = commands.add_parser("pipeline", help="check, solve and verify two complete captures in one command")
+    pipeline.add_argument("--config", required=True, type=Path)
+    pipeline.add_argument("--output", required=True, type=Path, help="new output directory")
     solve_cmd = commands.add_parser("solve", help="solve three camera extrinsics from a complete capture")
     verify_cmd = commands.add_parser("verify", help="validate frozen extrinsics on a second capture")
     for cmd in (solve_cmd, verify_cmd):
@@ -27,6 +37,23 @@ def main():
         verify_cmd.add_argument("--max-" + metric, required=True, type=float)
     args = parser.parse_args()
     try:
+        if args.command == "bindings":
+            from .api import describe_urdf
+
+            print(json.dumps(describe_urdf(args.urdf, {"left": args.left_mount, "right": args.right_mount})))
+            return 0
+        if args.command == "check":
+            from .api import check_capture
+
+            result = check_capture(args.run, args.purpose)
+            print(json.dumps(result))
+            return int(not result["ready"])
+        if args.command == "pipeline":
+            from .api import run_pipeline
+
+            result = run_pipeline(args.config, args.output)
+            print(json.dumps(result))
+            return int(result["status"] != "cross_view_passed_requires_physical_check")
         if args.command == "detect":
             import cv2
 
@@ -42,7 +69,7 @@ def main():
             if not cv2.imwrite(str(args.output / "detected.png"), overlay):
                 raise OSError("could not write detection overlay")
             print(json.dumps({key: value for key, value in result.items() if key in (
-                "valid", "marker_ids", "corner_count", "reprojection_rms_px", "reason",
+                "valid", "marker_ids", "faces", "corner_count", "reprojection_rms_px", "reason",
             )}))
             return int(not result["valid"])
         if args.command == "demo":

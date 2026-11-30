@@ -18,3 +18,4 @@ jobs:
       - run: aprilcube-calibration demo --output "$RUNNER_TEMP/aprilcube-demo"
       - run: aprilcube-calibration demo --fixture six-axis --output "$RUNNER_TEMP/aprilcube-six-axis"
       - run: python -B tests/test_pipeline.py
+      - run: python -B tests/test_agent_api.py

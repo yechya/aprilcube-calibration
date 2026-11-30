@@ -1,8 +1,24 @@
 # AprilCube 三相机外参标定 SOP
 
-用一颗 88 mm AprilCube 求解左腕、右腕和固定相机的外参。Python 工具可以离线检测 RGB、求解外参，并在**另一个方块摆位**上验收冻结结果。无需 ROS2、GPU 或机器人即可跑通合成示例。支持 Nero 七轴、UR 六轴，以及具有相同相机拓扑的固定基座双臂；求解器不按品牌分支。
+用一颗 88 mm AprilCube 求解左腕、右腕和固定相机的外参。Python 工具可以接收设备采集、配对反馈、离线检测 RGB、求解外参，并在**另一个方块摆位**上验收冻结结果。无需 ROS2、GPU 或机器人即可跑通合成示例。支持 Nero 七轴、UR 六轴，以及具有相同相机拓扑的固定基座双臂；求解器不按品牌分支。
 
 > 公开版不连接相机、不控制机器人。真机采集由操作者使用本机已确认安全的采集工具完成，并导出[采集格式](docs/capture-format.md)。本项目未用公开流程完成真机端到端验收。
+
+## 让你机器上的 Agent 来跑
+
+把 [Agent 接入 prompt](AGENT_PROMPT.md) 复制给设备侧 Agent。它会先跑离线自检，再核对设备和本体，用[原子 Python API](docs/agent-api.md)接入本机采集链。真机运动、时钟与实体验收由现场和操作者把关。
+
+一键离线自检（在检出的仓库运行）：
+
+```bash
+./scripts/run_pipeline.sh demo --output demo-output
+```
+
+采集完成后，将两批目录和明确验收限值写入 [会话配置](examples/session.json)，一条命令运行标准离线流程：
+
+```bash
+./scripts/run_pipeline.sh pipeline --config session.json --output result
+```
 
 ## 三条命令跑通
 
@@ -54,6 +70,7 @@ python3.12 -m venv .venv
 
 ```bash
 .venv/bin/python -B tests/test_pipeline.py
+.venv/bin/python -B tests/test_agent_api.py
 ```
 
 测试用六轴与七轴两种合成已知变换，检查三路外参、留出、独立验收，并验证批次重复、漏样、URDF 被改、配对时戳不合格时会拒绝。许可证：[MIT](LICENSE)。

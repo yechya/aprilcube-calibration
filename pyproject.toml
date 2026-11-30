@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aprilcube-calibration"
-version = "0.2.0"
+version = "0.3.0"
 description = "Offline calibration SOP for two wrist cameras and a fixed camera using an 88 mm AprilCube"
 readme = "README.md"
 license = "MIT"

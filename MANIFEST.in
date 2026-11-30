@@ -1,0 +1,2 @@
+include AGENT_PROMPT.md
+include docs/*.md examples/session.json scripts/run_pipeline.sh

@@ -1,0 +1,9 @@
+{
+  "fit_run": "fit-a",
+  "verify_run": "verify-b",
+  "limits": {
+    "translation_mm": null,
+    "rotation_deg": null,
+    "reprojection_px": null
+  }
+}

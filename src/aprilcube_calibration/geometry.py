@@ -2,6 +2,7 @@
 
 import json
 from hashlib import sha256
+from numbers import Real
 from pathlib import Path
 from uuid import UUID
 
@@ -16,6 +17,8 @@ from .contract import (
     ROLES,
     SOLUTION_FORMAT,
     VERIFICATION_FORMAT,
+    check_frame_files,
+    validate_capture_settings,
     write_json,
 )
 from .kinematics import Kinematics
@@ -64,6 +67,12 @@ def pose_spread(poses, reference):
 CUBE_PATH = Path(__file__).with_name("aprilcube_88mm.json")
 
 
+def marker_faces(ids):
+    """Visible cube faces for the bundled six groups of nine tag IDs."""
+    labels = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+    return sorted({labels[i // 9] for i in ids if 0 <= i < 54})
+
+
 class Cube:
     def __init__(self):
         self.model = json.loads(CUBE_PATH.read_text())
@@ -77,7 +86,7 @@ class Cube:
         matches = {} if ids is None else {
             int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners, strict=True) if i in self.corners
         }
-        result = {"valid": False, "marker_ids": list(matches), "corner_count": 4 * len(matches)}
+        result = {"valid": False, "marker_ids": list(matches), "corner_count": 4 * len(matches), "faces": marker_faces(matches)}
         if ids is not None:
             cv2.aruco.drawDetectedMarkers(overlay, corners, ids)
         if len(matches) < 2:
@@ -135,9 +144,7 @@ def read_capture(run):
         [path.parent.name for path in paths] != sorted(session["sample_ids"])
     ):
         raise ValueError("capture_sample_list_differs_from_completion_receipt")
-    if not all(np.isfinite(config[key]) and config[key] > 0
-               for key in ("max_frame_age_s", "max_encoder_skew_s", "pose_separation_rad")):
-        raise ValueError("capture_time_and_pose_bounds_require_positive_finite_values")
+    validate_capture_settings(config)
     urdf = run / "kinematics.urdf"
     digest = sha256(urdf.read_bytes()).hexdigest()
     if digest != config["kinematics_urdf_sha256"]:
@@ -151,6 +158,7 @@ def read_capture(run):
         if wrist not in ROLES[:2] or set(sample["frames"]) != {wrist, "fixed"}:
             raise ValueError("sample_requires_moving_wrist_and_fixed:" + str(path))
         for role, frame in sample["frames"].items():
+            check_frame_files(path.parent, frame)
             camera = frame["camera"]
             if camera["serial"] != config["cameras"][role] or profiles.setdefault(role, camera) != camera:
                 raise ValueError("sample_camera_profile_mismatch:" + role)
@@ -187,14 +195,12 @@ def distinct_wrist_samples(rows, tolerance):
     return distinct
 
 
-def solve(run, output):
-    run, config, digest, samples, rejected, profiles = read_capture(run)
-    training, heldout, initial, diagnostics = [], [], {}, {}
+def fit_rows(config, samples, rejected):
+    training, heldout, diagnostics = [], [], {}
     heldout_every = config.get("heldout_every", 5)
     if type(heldout_every) is not int or heldout_every < 2:
         raise ValueError("heldout_every_requires_integer_at_least_two")
     heldout_ids, duplicate_ids = set(), set()
-    cube_poses = []
     for role in ROLES[:2]:
         arm = role.removesuffix("_wrist")
         rows = [s for s in samples if s["role"] == role]
@@ -215,23 +221,10 @@ def solve(run, output):
         if len(train) < 6 or not hold:
             raise ValueError(f"{arm}:need_six_distinct_training_and_one_heldout_pose")
         g = [s["world_from_mount"] for s in train]
-        c = [np.asarray(s["detection"]["camera_from_cube"]) for s in train]
         rotations = np.array([Rotation.from_matrix(g[0][:3, :3].T @ p[:3, :3]).as_rotvec() for p in g[1:]])
         singular = np.linalg.svd(rotations, compute_uv=False)
         if np.linalg.matrix_rank(rotations) < 2:
             raise ValueError(f"{arm}:hand_eye_unobservable_need_rotation_about_nonparallel_axes")
-        r, t = cv2.calibrateHandEye(
-            [p[:3, :3] for p in g],
-            [p[:3, 3] for p in g],
-            [p[:3, :3] for p in c],
-            [p[:3, 3] for p in c],
-            method=cv2.CALIB_HAND_EYE_PARK,
-        )
-        x = transform(r, t)
-        if not np.isfinite(x).all() or not np.allclose(r.T @ r, np.eye(3), atol=1e-5):
-            raise ValueError(f"{arm}:hand_eye_solver_invalid")
-        initial[arm] = x
-        cube_poses.extend(a @ x @ b for a, b in zip(g, c, strict=True))
         diagnostics[arm] = {
             "training_samples": [s["sample"] for s in train],
             "heldout_samples": [s["sample"] for s in hold],
@@ -245,11 +238,35 @@ def solve(run, output):
     fixed_hold = [s for s in fixed if s["sample"] in heldout_ids]
     if len(fixed_train) < 2 or not fixed_hold:
         raise ValueError("need_two_training_and_one_heldout_fixed_view")
-    z = mean_pose(cube_poses)
-    h = mean_pose([z @ np.linalg.inv(s["detection"]["camera_from_cube"]) for s in fixed_train])
-    start = np.concatenate([pack(initial["left"]), pack(initial["right"]), pack(z), pack(h)])
     training.extend(fixed_train)
     heldout.extend(fixed_hold)
+    return training, heldout, diagnostics, fixed
+
+
+def solve(run, output):
+    run, config, digest, samples, rejected, profiles = read_capture(run)
+    training, heldout, diagnostics, fixed = fit_rows(config, samples, rejected)
+    initial, cube_poses = {}, []
+    for arm in ARMS:
+        train = [row for row in training if row["role"] == arm + "_wrist"]
+        g = [row["world_from_mount"] for row in train]
+        c = [np.asarray(row["detection"]["camera_from_cube"]) for row in train]
+        r, t = cv2.calibrateHandEye(
+            [p[:3, :3] for p in g],
+            [p[:3, 3] for p in g],
+            [p[:3, :3] for p in c],
+            [p[:3, 3] for p in c],
+            method=cv2.CALIB_HAND_EYE_PARK,
+        )
+        x = transform(r, t)
+        if not np.isfinite(x).all() or not np.allclose(r.T @ r, np.eye(3), atol=1e-5):
+            raise ValueError(f"{arm}:hand_eye_solver_invalid")
+        initial[arm] = x
+        cube_poses.extend(a @ x @ b for a, b in zip(g, c, strict=True))
+    z = mean_pose(cube_poses)
+    h = mean_pose([z @ np.linalg.inv(s["detection"]["camera_from_cube"])
+                   for s in training if s["role"] == "fixed"])
+    start = np.concatenate([pack(initial["left"]), pack(initial["right"]), pack(z), pack(h)])
 
     def matrices(parameters):
         return [unpack(parameters[i : i + 6]) for i in range(0, 24, 6)]
@@ -305,8 +322,8 @@ def solve(run, output):
         "kinematics": config["kinematics"],
         "mount_from_color": {role: pose.tolist() for role, pose in mounts.items()},
         "world_from_cube": cube.tolist(),
-        "mount_from_left_ir": {role: (pose @ profiles[role]["color_from_left_ir"]).tolist()
-                               for role, pose in mounts.items()},
+        "mount_from_left_ir": {role: (pose @ rigid_transform(profiles[role]["color_from_left_ir"])).tolist()
+                               for role, pose in mounts.items() if "color_from_left_ir" in profiles[role]},
         "camera_profiles": profiles,
         "fixed_camera_cube_stability": pose_spread(
             [np.asarray(s["detection"]["camera_from_cube"]) for s in fixed], np.linalg.inv(head) @ cube
@@ -331,10 +348,52 @@ def solve(run, output):
     return result
 
 
+def paired_rows(rows, tolerance):
+    fixed_ids = {row["sample"] for row in rows if row["role"] == "fixed"}
+    paired = {role: [row for row in rows if row["role"] == role and row["sample"] in fixed_ids]
+              for role in ROLES[:2]}
+    return paired, {role: len(distinct_wrist_samples(group, tolerance)) for role, group in paired.items()}
+
+
+def check_capture(run, purpose="fit"):
+    """Read-only readiness and rejection evidence, without optimizing or passing acceptance."""
+    run, config, _, rows, rejected, _ = read_capture(run)
+    _, paired = paired_rows(rows, config["pose_separation_rad"])
+    if purpose not in ("fit", "verify"):
+        raise ValueError("purpose_must_be_fit_or_verify")
+    result = {"run": str(run), "capture_id": config["capture_id"], "purpose": purpose,
+              "views": {}, "distinct_paired_poses": paired, "rejected": rejected, "issues": []}
+    for role in ROLES:
+        dr = [r["detection"] for r in rows if r["role"] == role]
+        faces = [marker_faces(d["marker_ids"]) for d in dr if "marker_ids" in d]
+        result["views"][role] = {"valid": len(dr), "single_face": sum(len(f) == 1 for f in faces),
+                                 "multi_face": sum(len(f) >= 2 for f in faces), "unknown_faces": len(dr) - len(faces)}
+    try:
+        if purpose == "fit":
+            train, held, diagnostics, _ = fit_rows(config, rows, rejected)
+            result["fit"] = diagnostics
+            for role in ROLES:
+                result["views"][role].update(training=sum(r["role"] == role for r in train),
+                                               heldout=sum(r["role"] == role for r in held))
+        elif min(paired.values()) < 2:
+            raise ValueError("verification_needs_two_distinct_valid_paired_poses_per_arm")
+    except ValueError as error:
+        result["issues"].append(str(error))
+    result["ready"] = not result["issues"]
+    return result
+
+
+def validate_limits(limits):
+    if set(limits) != {"translation_mm", "rotation_deg", "reprojection_px"}:
+        raise ValueError("verification_requires_translation_rotation_and_reprojection_limits")
+    if not all(isinstance(v, Real) and not isinstance(v, bool) and np.isfinite(float(v)) and float(v) > 0
+               for v in limits.values()):
+        raise ValueError("verification_limits_require_positive_finite_values")
+
+
 def verify(run, solution, output, limits):
     """Test frozen extrinsics on a second, independently placed stationary cube."""
-    if not all(np.isfinite(v) and v > 0 for v in limits.values()):
-        raise ValueError("verification_limits_require_positive_finite_values")
+    validate_limits(limits)
     source = Path(solution).resolve()
     data = source.read_bytes()
     fit = json.loads(data)
@@ -355,12 +414,13 @@ def verify(run, solution, output, limits):
     fixed_poses = {sample: mounts["fixed"] @ row["detection"]["camera_from_cube"]
                    for sample, row in fixed_by_sample.items()}
     cube_poses = {role: [] for role in ROLES[:2]} | {"fixed": list(fixed_poses.values())}
-    paired = {role: [] for role in ROLES[:2]}
+    paired, counts = paired_rows(rows, config["pose_separation_rad"])
+    if min(counts.values()) < 2:
+        raise ValueError("verification_needs_two_distinct_valid_paired_poses_per_arm")
     comparisons = []
-    for wrist in (r for r in rows if r["role"] != "fixed" and r["sample"] in fixed_by_sample):
+    for wrist in (r for group in paired.values() for r in group):
         role = wrist["role"]
         fixed = fixed_by_sample[wrist["sample"]]
-        paired[role].append(wrist)
         world_from_wrist = wrist["world_from_mount"] @ mounts[role]
         cube_fixed = fixed_poses[wrist["sample"]]
         cube_wrist = world_from_wrist @ wrist["detection"]["camera_from_cube"]
@@ -375,8 +435,6 @@ def verify(run, solution, output, limits):
                 "fixed": float(np.sqrt(np.mean(np.sum(reproject(np.linalg.inv(mounts["fixed"]) @ cube_wrist, fixed)**2, axis=1)))),
             },
         })
-    if any(len(distinct_wrist_samples(rows, config["pose_separation_rad"])) < 2 for rows in paired.values()):
-        raise ValueError("verification_needs_two_distinct_valid_paired_poses_per_arm")
     mean_poses = {role: mean_pose(poses) for role, poses in cube_poses.items()}
     wrists = {key: values[0] for key, values in pose_spread([mean_poses["left_wrist"]], mean_poses["right_wrist"]).items()}
     fixed_stability = pose_spread(cube_poses["fixed"], cube_poses["fixed"][0])

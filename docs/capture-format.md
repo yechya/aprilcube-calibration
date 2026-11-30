@@ -41,15 +41,16 @@ Each `sample.json` contains `arm` (`left` or `right`) and `frames`, an object wi
 
 | Key | Meaning |
 | --- | --- |
-| `camera` | Profile with `serial`, 3×3 `K`, OpenCV `distortion`, and 4×4 `color_from_left_ir` (IR optical → RGB optical, metres). Profiles must be constant per role across both batches. Use identity only for a camera with no distinct IR frame; ignore the derived IR output in that case. |
+| `camera` | Profile with `serial`, 3×3 `K`, OpenCV `distortion`, and optionally 4×4 `color_from_left_ir` (IR optical → RGB optical, metres). Profiles must be constant per role across both batches. Omit IR if absent or unmeasured. |
 | `requested_at_s`, `timestamp_s`, `received_at_s` | Request, exposure, and receive times, in seconds in the same verified clock domain |
 | `timestamp_domain` | `global_time` (the RealSense spelling `timestamp_domain.global_time` is also accepted) |
 | `encoders` | The exposure-aligned observation described below |
+| `attachments` | Optional map of evidence files (`rgb`, `overlay`) to filenames inside the same sample directory. Referenced files must accompany the capture. |
 | `detection` | Full JSON from `detect`, including invalid detections and their reason |
 
 For `detect --camera`, use the same `camera` profile. The detector uses `K` and `distortion`; it does not estimate or change either. Archive raw RGB and overlays alongside the numeric records for diagnosis. The offline solver does not open the raw RGB paths.
 
-`encoders` contains `source: "source_timestamped_encoders"`, `oracle: false`, a `timestamp_s` equal to the exposure, `source_times_by_arm` mapping each arm to `[before_s, after_s]` that actually bracketed that exposure, and `positions_rad` mapping `left`/`right` to measured joint positions interpolated at exposure time, in the exact order of `robot_arms[arm].joint_names`. Names must not repeat and both vectors must match their declared lengths. Both wrist and fixed frames require this evidence. Preserve source logs to audit the interpolation. Older Nero captures may use `source: "interpolated_official_ros2_source_stamps"` with the same semantics. Do not invent time brackets or stamp commands as observations.
+`encoders` contains `source: "source_timestamped_encoders"`, `oracle: false`, a `timestamp_s` equal to the exposure, `source_times_by_arm` mapping each arm to `[before_s, after_s]` that actually bracketed that exposure, and `positions_rad` mapping `left`/`right` to measured joint positions interpolated at exposure time, in the exact order of `robot_arms[arm].joint_names`. Names must not repeat and both vectors must match their declared lengths. Both wrist and fixed frames require this evidence. Preserve source logs to audit the interpolation. The Python writer also archives the original bracket positions as `source_positions_rad_by_arm`. Older Nero captures may use `source: "interpolated_official_ros2_source_stamps"` with the same semantics. Do not invent time brackets or stamp commands as observations.
 
 ## Output and boundaries
 
