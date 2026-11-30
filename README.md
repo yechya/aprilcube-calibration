@@ -1,0 +1,47 @@
+# AprilCube 三相机外参标定 SOP
+
+用一颗 88 mm AprilCube 求解左腕、右腕和固定相机的外参。Python 工具可以离线检测 RGB、求解外参，并在**另一个方块摆位**上验收冻结结果。无需 ROS2、GPU 或机器人即可跑通合成示例。
+
+> 公开版不连接相机、不控制机器人。真机采集由操作者使用本机已确认安全的采集工具完成，并导出[采集格式](docs/capture-format.md)。本项目未用公开流程完成真机端到端验收。
+
+## 三条命令跑通
+
+需要 Python 3.12。进入检出的仓库目录：
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install .
+.venv/bin/aprilcube-calibration demo --output demo-output
+```
+
+`demo` 生成两个摆位的合成样本、已知真值、`extrinsics.json` 和 `verification.json`。退出码 `0` 且报告状态为 `cross_view_passed_requires_physical_check`，表示离线链路和跨视角验收跑通。示例的阈值、轨迹及尺寸不用于真实机器人。`demo-output` 必须是新目录。
+
+## 真机标定步骤
+
+1. **准备方块和本体。** 随包模型对应边长 **88 mm**、标签黑框边长 **24 mm**、六面各九个标签（ID 0–53）的方块，使用 **ArUco `DICT_4X4_100`**，不是 `tag36h11`。对照[角点模型](src/aprilcube_calibration/aprilcube_88mm.json)核对实物尺寸、标签位置和朝向。`kinematics.urdf` 必须对应机器当前已核对的关节零点；本流程不求零点、不改工具长度、不标内参。提前确定三路 RGB 的设备标识、内参和畸变系数，以及实际任务允许的误差和测量不确定度。
+2. **摆位 A：采拟合数据。** 把方块固定在不晃动的桌面或座上，在机器人世界系量出包含方块和座的保守包围盒。空夹爪，用当地已批准的机器人控制流程安全摆位；每个姿态确认到位、停稳后，记录运动腕与固定相机两张 RGB，以及每个曝光时刻前后、同一时钟域的双臂编码器反馈。每臂建议采 12 个分散的姿态；应绕不同轴改变朝向，避免只绕单轴或只做平移。能看到两个相邻面更好，三台相机无需看到同一面。用下述 `detect` 检查标签和角点，将产物配入采集批次。不要把渲染关节角、命令角或采图后的最新反馈当成曝光时的实测反馈。
+3. **离线求解。** `solve` 用已知 FK 和三路共同的三维角点联合求解。需要每臂至少 8 个有效且不同的姿态（训练至少 6 个），固定与两腕均须有留出画面。默认示例每第 4 组留出，配对固定帧同组留出。先看三路训练／留出误差、拒绝帧及退化诊断；低训练重投影误差不等于低空间误差。
+4. **摆位 B：独立验收。** 换一个位置，尽量同时改变朝向；两次实测包围盒须不重叠。用相同本体、相机和内参另采一批，左右腕各至少有两组有效且不同的腕—固定配对。用 `verify` 复查，不把这批角点回灌求解。报告列出各对观测还原的方块中心差（mm）、转角差（°）、双向重投影 RMS（px）和固定相机跨帧稳定性。失败不发布。
+5. **独立实体复核，再部署。** 在机器人世界系独立量出刚性基准件上可辨认的点，用冻结外参将三路各自解出的方块角点变换到世界系，再与实测坐标对比；记录测量方法及不确定度。若下游用红外或深度，另外验 RGB→IR→世界的链路。只有达到预先约定的物理阈值、经操作者批准后，才把外参写入新版本的机器人配置；保留旧配置用于回退。求解器不会修改真机或现役参数。
+
+```bash
+.venv/bin/aprilcube-calibration detect --image frame.png --camera camera.json --output detected-frame
+.venv/bin/aprilcube-calibration solve --run fit-a --output extrinsics.json
+.venv/bin/aprilcube-calibration verify --run verify-b --solution extrinsics.json \
+  --output verification.json --max-translation-mm "$MAX_MM" \
+  --max-rotation-deg "$MAX_DEG" --max-reprojection-px "$MAX_PX"
+```
+
+`MAX_MM`、`MAX_DEG`、`MAX_PX` 由使用方在采集前确定。检测器的 3 px 界限只用于单帧 PnP 筛图，不是外参验收限值。输出矩阵使用 `A_from_B` 方向（把 B 系坐标映到 A 系），平移单位米、相机系为 RGB optical。
+
+### 方块为什么有用
+
+求解器把每个标签四角映射到一个共同的三维方块坐标系。同帧看到相邻面时，角点不共面，可更好地区分倾角与沿视线的距离变化。不同相机可以看不同面，仍可通过同一几何模型对齐。单面帧目前不强制拒绝；没有多面相对单面的真机绝对精度对照。几何模型基于 [AprilCube](https://github.com/younghyopark/aprilcube) v0.3.1 的角点输出；本仓库不包含其源码。
+
+## 复跑测试
+
+```bash
+.venv/bin/python -B tests/test_pipeline.py
+```
+
+测试用合成已知变换，检查三路外参、留出、独立验收，并验证批次重复、漏样、URDF 被改、配对时戳不合格时会拒绝。许可证：[MIT](LICENSE)。

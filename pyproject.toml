@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=78"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aprilcube-calibration"
+version = "0.1.0"
+description = "Offline calibration SOP for two wrist cameras and a fixed camera using an 88 mm AprilCube"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0,<3",
+    "scipy>=1.14,<2",
+    "opencv-python-headless==4.14.0.94",
+    "yourdfpy==0.0.60",
+]
+
+[project.scripts]
+aprilcube-calibration = "aprilcube_calibration.cli:main"
+
+[project.urls]
+Repository = "https://github.com/yechya/aprilcube-calibration"
+
+[tool.setuptools.package-data]
+aprilcube_calibration = ["aprilcube_88mm.json"]
