@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
@@ -43,24 +44,56 @@ def cli(*args, expected=0):
     return p
 
 
-def test_solve_verify(out):
-    cube, urdf, fk, mounts, center = fixture(out)
+def test_solve_verify(out, fixture_name):
+    out.mkdir()
+    cube, urdf, fk, bindings, mounts, center = fixture(out, fixture_name)
     train, test = out / "train", out / "verify"
-    write_capture(train, cube, urdf, fk, mounts, center, seed=3)
-    write_capture(test, cube, urdf, fk, mounts, center + [0.0, 0.14, 0.0], seed=4)
+    write_capture(train, cube, urdf, fk, bindings, mounts, center, seed=3)
+    write_capture(test, cube, urdf, fk, bindings, mounts, center + [0.0, 0.14, 0.0], seed=4)
     solution = out / "extrinsics.json"
     cli("solve", "--run", train, "--output", solution)
     fit = json.loads(solution.read_text())
     assert fit["optimizer"]["jacobian_rank"] == 24
-    for role, key in zip(ROLES, ("left_gripper_from_left_camera", "right_gripper_from_right_camera",
-                                "world_from_third_camera"), strict=True):
-        errors = pose_spread([np.asarray(fit[key])], mounts[role])
+    frames = fit["kinematics"]["mount_frames"]
+    assert frames["fixed"] == fk.base_link
+    for arm in ARMS:
+        assert frames[arm + "_wrist"] == bindings[arm]["mount_link"]
+        assert fit["kinematics"]["joint_names"][arm] == bindings[arm]["joint_names"]
+    for role in ROLES:
+        errors = pose_spread([np.asarray(fit["mount_from_color"][role])], mounts[role])
         assert max(map(max, errors.values())) < 1e-5, errors
     assert {r["role"] for r in fit["reprojection"] if r["split"] == "heldout"} == set(ROLES)
     limits = ("--max-translation-mm", "1", "--max-rotation-deg", "1", "--max-reprojection-px", "1")
     report = out / "verification.json"
     cli("verify", "--run", test, "--solution", solution, "--output", report, *limits)
     assert json.loads(report.read_text())["status"] == "cross_view_passed_requires_physical_check"
+    conf_path = test / "config.json"
+    config_text = conf_path.read_text()
+    config = json.loads(config_text)
+    config["robot_arms"]["left"]["joint_names"].reverse()
+    conf_path.write_text(json.dumps(config))
+    p = cli("verify", "--run", test, "--solution", solution, "--output", out / "different-order.json",
+            *limits, expected=1)
+    assert "verification_requires_same_kinematics_and_camera_profiles" in p.stderr
+    config["robot_arms"]["left"]["mount_link"] = bindings["right"]["mount_link"]
+    conf_path.write_text(json.dumps(config))
+    p = cli("solve", "--run", test, "--output", out / "wrong-mount.json", expected=1)
+    assert "encoder_joints_do_not_match_mount_chain:left" in p.stderr
+    conf_path.write_text(config_text)
+    snapshot = test / "kinematics.urdf"
+    snapshot_text = snapshot.read_text()
+    for index, (anchor, replacement) in enumerate((
+        ('<robot name="synthetic">', '<robot name="synthetic"><link name="unattached"/>'),
+        ('</robot>', '<link name="unattached"/></robot>'),
+    )):
+        snapshot.write_text(snapshot_text.replace(anchor, replacement, 1))
+        config = json.loads(config_text)
+        config["kinematics_urdf_sha256"] = sha256(snapshot.read_bytes()).hexdigest()
+        conf_path.write_text(json.dumps(config))
+        p = cli("solve", "--run", test, "--output", out / f"extra-root-{index}.json", expected=1)
+        assert "kinematics_requires_single_urdf_root" in p.stderr
+    snapshot.write_text(snapshot_text)
+    conf_path.write_text(config_text)
     moved_bounds = json.loads((test / "config.json").read_text())
     moved_bounds["cube_bounds"] = json.loads((train / "config.json").read_text())["cube_bounds"]
     (test / "config.json").write_text(json.dumps(moved_bounds))
@@ -98,7 +131,7 @@ def test_solve_verify(out):
             *limits, expected=1)
     assert "capture_kinematics_snapshot_changed" in p.stderr
     snapshot.write_bytes(saved)
-    fit["world_from_third_camera"][0][3] += 0.02
+    fit["mount_from_color"]["fixed"][0][3] += 0.02
     bad = out / "bad.json"
     write_json(bad, fit)
     report = out / "failed.json"
@@ -106,7 +139,7 @@ def test_solve_verify(out):
     assert json.loads(report.read_text())["status"] == "cross_view_failed"
 
     drifting = out / "drifting"
-    write_capture(drifting, cube, urdf, fk, mounts, center + [0., 0.14, 0.], seed=4, drifting=True)
+    write_capture(drifting, cube, urdf, fk, bindings, mounts, center + [0., 0.14, 0.], seed=4, drifting=True)
     wide_limits = ("--max-translation-mm", "200", "--max-rotation-deg", "180", "--max-reprojection-px", "500")
     report = out / "drift.json"
     cli("verify", "--run", drifting, "--solution", solution, "--output", report, *wide_limits, expected=1)
@@ -115,7 +148,7 @@ def test_solve_verify(out):
     assert all(not any(pair["cube_center_in_measured_bounds"].values()) for pair in actual["comparisons"])
 
     duplicate = out / "duplicate"
-    write_capture(duplicate, cube, urdf, fk, mounts, center + [0., 0.14, 0.], seed=4, duplicate=True)
+    write_capture(duplicate, cube, urdf, fk, bindings, mounts, center + [0., 0.14, 0.], seed=4, duplicate=True)
     p = cli("verify", "--run", duplicate, "--solution", solution, "--output", out / "duplicate.json", *limits,
             expected=1)
     assert "verification_needs_two_distinct_valid_paired_poses_per_arm" in p.stderr
@@ -167,5 +200,6 @@ if __name__ == "__main__":
     cube = Cube()
     with TemporaryDirectory() as tmp:
         test_detector(cube, Path(tmp))
-        test_solve_verify(Path(tmp))
-    print("AprilCube detection, three extrinsics, held-out fit, independent acceptance and negative cases passed")
+        for fixture_name in ("seven-axis", "six-axis"):
+            test_solve_verify(Path(tmp) / fixture_name, fixture_name)
+    print("AprilCube detection, three extrinsics, held-out fit, independent acceptance and negative cases passed for seven-axis and six-axis fixtures")

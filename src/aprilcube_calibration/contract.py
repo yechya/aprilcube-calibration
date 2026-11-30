@@ -3,11 +3,11 @@
 import json
 from pathlib import Path
 
-CAPTURE_FORMAT = "aprilcube.capture.v1"
-SOLUTION_FORMAT = "aprilcube.extrinsics.v1"
-VERIFICATION_FORMAT = "aprilcube.verification.v1"
+CAPTURE_FORMAT = "aprilcube.capture.v2"
+SOLUTION_FORMAT = "aprilcube.extrinsics.v2"
+VERIFICATION_FORMAT = "aprilcube.verification.v2"
 ROLES = ("left_wrist", "right_wrist", "fixed")
-MOUNTS = {role: role.replace("_wrist", "_gripper_base") for role in ROLES[:2]} | {"fixed": "world"}
+ARMS = ("left", "right")
 
 
 def write_json(path, value):

@@ -13,6 +13,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     demo_cmd = commands.add_parser("demo", help="run the full offline pipeline on synthetic data")
     demo_cmd.add_argument("--output", required=True, type=Path, help="new output directory")
+    demo_cmd.add_argument("--fixture", choices=("seven-axis", "six-axis"), default="seven-axis")
     detect = commands.add_parser("detect", help="detect AprilCube corners in a saved RGB image")
     for key in ("image", "camera", "output"):
         detect.add_argument("--" + key, required=True, type=Path)
@@ -47,7 +48,7 @@ def main():
         if args.command == "demo":
             from .demo import demo
 
-            result = demo(args.output)
+            result = demo(args.output, args.fixture)
         else:
             from .geometry import solve, verify
 

@@ -7,18 +7,18 @@ from uuid import UUID
 
 import cv2
 import numpy as np
-import yourdfpy
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .contract import (
+    ARMS,
     CAPTURE_FORMAT,
-    MOUNTS,
     ROLES,
     SOLUTION_FORMAT,
     VERIFICATION_FORMAT,
     write_json,
 )
+from .kinematics import Kinematics
 
 
 def rigid_transform(value):
@@ -110,17 +110,14 @@ def timed_encoder_positions(frame, config):
             or encoders.get("oracle") is not False:
         raise ValueError("source_timestamped_real_encoders_required")
     exposure, start, end = (float(frame[key]) for key in ("timestamp_s", "requested_at_s", "received_at_s"))
-    stamps = np.asarray([encoders["source_times_by_arm"][side] for side in ("left", "right")], dtype=float)
+    stamps = np.asarray([encoders["source_times_by_arm"][side] for side in ARMS], dtype=float)
     if (frame["timestamp_domain"] not in ("global_time", "timestamp_domain.global_time")
             or encoders["timestamp_s"] != exposure or not 0 < start <= exposure <= end
             or end - exposure > config["max_frame_age_s"] or stamps.shape != (2, 2)
             or not np.isfinite(stamps).all() or not np.all(stamps[:, 0] <= exposure)
             or not np.all(exposure <= stamps[:, 1]) or np.max(np.abs(stamps - exposure)) > config["max_encoder_skew_s"]):
         raise ValueError("capture_encoder_exposure_pair_outside_time_bounds")
-    q = np.asarray([encoders["positions_rad"][side] for side in ("left", "right")])
-    if q.shape != (2, 7) or not np.isfinite(q).all():
-        raise ValueError("fourteen_finite_measured_joints_required")
-    return q
+    return encoders["positions_rad"]
 
 
 def read_capture(run):
@@ -145,12 +142,8 @@ def read_capture(run):
     digest = sha256(urdf.read_bytes()).hexdigest()
     if digest != config["kinematics_urdf_sha256"]:
         raise ValueError("capture_kinematics_snapshot_changed")
-    fk = yourdfpy.URDF.load(str(urdf), load_meshes=False, build_collision_scene_graph=False)
-    if fk.base_link != "world" or any(link not in fk.link_map for link in MOUNTS.values()):
-        raise ValueError("capture_requires_nero_world_and_mount_links")
-    joint_names = [f"{side}_joint{i}" for side in ("left", "right") for i in range(1, 8)]
-    if not set(joint_names).issubset(fk.actuated_joint_names):
-        raise ValueError("capture_urdf_missing_nero_arm_joints")
+    fk = Kinematics(urdf, config["robot_arms"])
+    config["kinematics"] = fk.description()
     samples, rejected, profiles = [], [], {}
     for path in paths:
         sample = json.loads(path.read_text())
@@ -163,12 +156,11 @@ def read_capture(run):
                 raise ValueError("sample_camera_profile_mismatch:" + role)
             detection = frame["detection"]
             row = {**frame, "sample": path.parent.name, "role": role}
-            q = timed_encoder_positions(frame, config)
+            q = fk.positions(timed_encoder_positions(frame, config))
             if role != "fixed":
-                row["moving_arm_q"] = tuple(q[0 if role == "left_wrist" else 1])
+                row["moving_arm_q"] = tuple(q[sample["arm"]])
                 if detection["valid"]:
-                    fk.update_cfg(dict(zip(joint_names, q.ravel(), strict=True)))
-                    row["world_from_gripper"] = fk.get_transform(MOUNTS[role]).copy()
+                    row["world_from_mount"] = fk.world_from_mount(role, q)
             if not detection["valid"]:
                 rejected.append({"sample": row["sample"], "role": role, "reason": detection["reason"],
                                  "moving_arm_q": row.get("moving_arm_q")})
@@ -222,7 +214,7 @@ def solve(run, output):
         hold = [s for s in distinct if s["sample"] in arm_heldout]
         if len(train) < 6 or not hold:
             raise ValueError(f"{arm}:need_six_distinct_training_and_one_heldout_pose")
-        g = [s["world_from_gripper"] for s in train]
+        g = [s["world_from_mount"] for s in train]
         c = [np.asarray(s["detection"]["camera_from_cube"]) for s in train]
         rotations = np.array([Rotation.from_matrix(g[0][:3, :3].T @ p[:3, :3]).as_rotvec() for p in g[1:]])
         singular = np.linalg.svd(rotations, compute_uv=False)
@@ -267,7 +259,7 @@ def solve(run, output):
         if row["role"] == "fixed":
             return np.linalg.inv(head) @ cube
         x = left if row["role"] == "left_wrist" else right
-        return np.linalg.inv(np.asarray(row["world_from_gripper"]) @ x) @ cube
+        return np.linalg.inv(np.asarray(row["world_from_mount"]) @ x) @ cube
 
     def residual(parameters, rows):
         return np.concatenate([reproject(predicted(parameters, row), row).ravel() for row in rows])
@@ -298,27 +290,24 @@ def solve(run, output):
             )
     for arm, x in (("left", left), ("right", right)):
         poses = [
-            np.asarray(s["world_from_gripper"]) @ x @ s["detection"]["camera_from_cube"]
+            np.asarray(s["world_from_mount"]) @ x @ s["detection"]["camera_from_cube"]
             for s in samples
             if s["role"] == arm + "_wrist"
         ]
         diagnostics[arm]["cube_pose_residuals"] = pose_spread(poses, cube)
+    mounts = dict(zip(ROLES, (left, right, head), strict=True))
     result = {
         "format": SOLUTION_FORMAT,
         "capture_id": config["capture_id"],
         "status": "candidate_requires_physical_validation",
         "units": "metres_radians",
         "transform_convention": "A_from_B maps column vectors in B into A; camera=RGB optical",
-        "left_gripper_from_left_camera": left.tolist(),
-        "right_gripper_from_right_camera": right.tolist(),
-        "fixed_camera_extrinsics_status": "candidate_requires_physical_validation",
-        "world_from_third_camera": head.tolist(),
+        "kinematics": config["kinematics"],
+        "mount_from_color": {role: pose.tolist() for role, pose in mounts.items()},
         "world_from_cube": cube.tolist(),
-        "left_gripper_from_left_ir": (left @ profiles["left_wrist"]["color_from_left_ir"]).tolist(),
-        "right_gripper_from_right_ir": (right @ profiles["right_wrist"]["color_from_left_ir"]).tolist(),
-        "world_from_third_left_ir": (head @ profiles["fixed"]["color_from_left_ir"]).tolist(),
+        "mount_from_left_ir": {role: (pose @ profiles[role]["color_from_left_ir"]).tolist()
+                               for role, pose in mounts.items()},
         "camera_profiles": profiles,
-        "wrist_installation_difference": pose_spread([right], left),
         "fixed_camera_cube_stability": pose_spread(
             [np.asarray(s["detection"]["camera_from_cube"]) for s in fixed], np.linalg.inv(head) @ cube
         ),
@@ -354,15 +343,14 @@ def verify(run, solution, output, limits):
         raise ValueError("unsupported_extrinsics_format")
     if UUID(config["capture_id"]) == UUID(fit["capture_id"]):
         raise ValueError("verification_requires_separate_capture")
-    if digest != fit["kinematics_urdf_sha256"] or profiles != fit["camera_profiles"]:
+    if (digest != fit["kinematics_urdf_sha256"] or config["kinematics"] != fit["kinematics"]
+            or profiles != fit["camera_profiles"]):
         raise ValueError("verification_requires_same_kinematics_and_camera_profiles")
     # A changed path (or a new filename) is not evidence that the target was moved.
     a, b = config["cube_bounds"], fit["cube_bounds"]
     if not np.any(np.abs(np.subtract(a["center"], b["center"])) > np.add(a["size"], b["size"]) / 2):
         raise ValueError("verification_requires_nonoverlapping_measured_cube_placement")
-    mounts = dict(zip(ROLES, map(rigid_transform, (
-        fit["left_gripper_from_left_camera"], fit["right_gripper_from_right_camera"], fit["world_from_third_camera"],
-    )), strict=True))
+    mounts = {role: rigid_transform(fit["mount_from_color"][role]) for role in ROLES}
     fixed_by_sample = {row["sample"]: row for row in rows if row["role"] == "fixed"}
     fixed_poses = {sample: mounts["fixed"] @ row["detection"]["camera_from_cube"]
                    for sample, row in fixed_by_sample.items()}
@@ -373,7 +361,7 @@ def verify(run, solution, output, limits):
         role = wrist["role"]
         fixed = fixed_by_sample[wrist["sample"]]
         paired[role].append(wrist)
-        world_from_wrist = wrist["world_from_gripper"] @ mounts[role]
+        world_from_wrist = wrist["world_from_mount"] @ mounts[role]
         cube_fixed = fixed_poses[wrist["sample"]]
         cube_wrist = world_from_wrist @ wrist["detection"]["camera_from_cube"]
         cube_poses[role].append(cube_wrist)

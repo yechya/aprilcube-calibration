@@ -1,6 +1,8 @@
-# Capture contract: `aprilcube.capture.v1`
+# Capture contract: `aprilcube.capture.v2`
 
-The public CLI is device-agnostic on input. An operator supplies the URDF, image observations and measured encoders. The current solver expects a Nero-style kinematic tree: root `world`, links `left_gripper_base` and `right_gripper_base`, and seven actuated joints per side, named `left_joint1` through `left_joint7` and `right_joint1` through `right_joint7`. Other robot models are not supported out of the box. Generate and inspect a complete working example with `aprilcube-calibration demo --output demo-output`.
+An operator supplies the capture-time URDF, image observations and measured encoders. The URDF has one common root for both fixed bases; this root is the calibration world. The base-to-base transform must already be known. The solver follows each configured wrist mount link to the root, permits fixed and independently actuated revolute/continuous joints, and requires the named encoder joints to match that chain exactly. The two wrist chains may not share actuated joints. The fixed camera is stationary in the root frame.
+
+Generate a complete example with `aprilcube-calibration demo --output demo-output` (seven axes) or add `--fixture six-axis` for a UR-style example. Neither fixture is a real robot geometry or an approved motion program.
 
 ```text
 fit-a/                             # separate directory for verify-b
@@ -19,9 +21,10 @@ fit-a/                             # separate directory for verify-b
 
 | Key | Meaning |
 | --- | --- |
-| `format` | `aprilcube.capture.v1` |
+| `format` | `aprilcube.capture.v2` |
 | `capture_id` | UUID v4 generated once per actual capture; preserve it if moving the directory |
 | `embodiment` | Human-readable identifier for the kinematics revision |
+| `robot_arms` | `left` and `right` bindings. Each has the URDF `mount_link` rigidly attached to the wrist camera and an ordered list `joint_names` matching recorded encoder values. |
 | `kinematics_urdf_sha256` | SHA-256 of the actual bytes of `kinematics.urdf` |
 | `cube` | Exact JSON object from the bundled [88 mm model](../src/aprilcube_calibration/aprilcube_88mm.json) |
 | `cube_bounds` | `{ "center": [x,y,z], "size": [sx,sy,sz] }`, measured world-frame AABB; size is full extent, values in metres |
@@ -46,10 +49,16 @@ Each `sample.json` contains `arm` (`left` or `right`) and `frames`, an object wi
 
 For `detect --camera`, use the same `camera` profile. The detector uses `K` and `distortion`; it does not estimate or change either. Archive raw RGB and overlays alongside the numeric records for diagnosis. The offline solver does not open the raw RGB paths.
 
-`encoders` contains `source: "source_timestamped_encoders"`, `oracle: false`, a `timestamp_s` equal to the exposure, `source_times_by_arm` mapping each arm to `[before_s, after_s]` that actually bracketed that exposure, and `positions_rad` mapping `left`/`right` to 7 measured joint positions interpolated at exposure time, in joint-name order. Both wrist and fixed frames require this evidence. Preserve source logs to audit the interpolation. Older Nero captures may use `source: "interpolated_official_ros2_source_stamps"` with the same semantics. Do not invent time brackets or stamp commands as observations.
+`encoders` contains `source: "source_timestamped_encoders"`, `oracle: false`, a `timestamp_s` equal to the exposure, `source_times_by_arm` mapping each arm to `[before_s, after_s]` that actually bracketed that exposure, and `positions_rad` mapping `left`/`right` to measured joint positions interpolated at exposure time, in the exact order of `robot_arms[arm].joint_names`. Names must not repeat and both vectors must match their declared lengths. Both wrist and fixed frames require this evidence. Preserve source logs to audit the interpolation. Older Nero captures may use `source: "interpolated_official_ros2_source_stamps"` with the same semantics. Do not invent time brackets or stamp commands as observations.
 
 ## Output and boundaries
 
-- `solve` writes `aprilcube.extrinsics.v1`: `left_gripper_from_left_camera`, `right_gripper_from_right_camera`, `world_from_third_camera`, the capture-time URDF hash, and training/held-out diagnostics. This is a candidate.
-- `verify` writes `aprilcube.verification.v1`: both capture IDs, frozen solution hash, bounds and per-pair errors. It checks consistency on a separate placement; it cannot prove absolute world accuracy independent of the robot kinematics.
+- `solve` writes `aprilcube.extrinsics.v2`: `mount_from_color` holds all three matrices by camera role; `kinematics.mount_frames` names their parent links, with `fixed` mapped to the URDF root. The report also records encoder ordering, the URDF hash and training/held-out diagnostics. This is a candidate.
+- `verify` writes `aprilcube.verification.v2`: both capture IDs, frozen solution hash, bounds and per-pair errors. It checks consistency on a separate placement; it cannot prove absolute world accuracy independent of the robot kinematics.
 - Paths, UUIDs, hashes and completion lists preserve identity and help detect incomplete transfers. They are not a substitute for keeping the original data and do not authenticate hand-edited measurements.
+
+## Preparing UR or Nero bindings
+
+For UR arms, qualify the left/right links and joints in the combined URDF (e.g. `left_tool0`, `right_tool0`; `left_shoulder_pan_joint` through `left_wrist_3_joint`). Use the names and order **from your capture**; position vector index 0 always denotes index 0 of `joint_names`, not the first joint in the URDF. `demo --fixture six-axis` deliberately writes vectors in reverse chain order to illustrate this. A rigid wrist bracket may be referenced to a flange or tool link, but a mount affected by unrecorded gripper motion is not valid.
+
+For an existing **v1** capture, work on copies of both batches. Add `robot_arms` from the original URDF and measured encoder order (the old Nero adapter wrote `left_joint1`…`left_joint7` and `right_joint1`…`right_joint7` and used each side's `*_gripper_base`); change `config.json.format` to `aprilcube.capture.v2`. Do not change UUIDs, measurements, timestamps, the URDF or the completion receipt. Run `solve` again to produce v2 extrinsics, then `verify`. The v2 CLI does not silently assume Nero bindings or reinterpret v1 extrinsics.

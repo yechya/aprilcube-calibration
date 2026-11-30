@@ -1,6 +1,6 @@
 # AprilCube 三相机外参标定 SOP
 
-用一颗 88 mm AprilCube 求解左腕、右腕和固定相机的外参。Python 工具可以离线检测 RGB、求解外参，并在**另一个方块摆位**上验收冻结结果。无需 ROS2、GPU 或机器人即可跑通合成示例。
+用一颗 88 mm AprilCube 求解左腕、右腕和固定相机的外参。Python 工具可以离线检测 RGB、求解外参，并在**另一个方块摆位**上验收冻结结果。无需 ROS2、GPU 或机器人即可跑通合成示例。支持 Nero 七轴、UR 六轴，以及具有相同相机拓扑的固定基座双臂；求解器不按品牌分支。
 
 > 公开版不连接相机、不控制机器人。真机采集由操作者使用本机已确认安全的采集工具完成，并导出[采集格式](docs/capture-format.md)。本项目未用公开流程完成真机端到端验收。
 
@@ -15,6 +15,18 @@ python3.12 -m venv .venv
 ```
 
 `demo` 生成两个摆位的合成样本、已知真值、`extrinsics.json` 和 `verification.json`。退出码 `0` 且报告状态为 `cross_view_passed_requires_physical_check`，表示离线链路和跨视角验收跑通。示例的阈值、轨迹及尺寸不用于真实机器人。`demo-output` 必须是新目录。
+
+换成六轴的 UR 风格合成示例（不同的 URDF 根节点、腕部安装 link、关节名和编码器顺序）：
+
+```bash
+.venv/bin/aprilcube-calibration demo --fixture six-axis --output demo-six-axis
+```
+
+## 机器人怎么接
+
+用一个 URDF 描述两只臂，把它们的基座以**实测或已核对的固定变换**接到同一根坐标系。配置左右腕相机各自刚性连接的 `mount_link` 和每臂编码器记录的 `joint_names` 顺序：例如 Nero 可选夹爪基座，UR 可选 `tool0` 或与相机刚连的法兰 link。关节数和名字由映射决定，两个采集批次必须使用同一份 URDF 和映射。固定相机永远解到 URDF 根系，不需要旧外参。
+
+适用范围是共享一个固定基座参考系、两条独立旋转关节链、两台随腕运动的相机和一台固定相机。移动底盘、外部运动轴、随动第三视角或未确定的双臂基座相对位姿不在当前范围。真实 UR 和 Nero 各用自己的采集驱动；公开包只消费数据，不发机器人命令。
 
 ## 真机标定步骤
 
@@ -32,7 +44,7 @@ python3.12 -m venv .venv
   --max-rotation-deg "$MAX_DEG" --max-reprojection-px "$MAX_PX"
 ```
 
-`MAX_MM`、`MAX_DEG`、`MAX_PX` 由使用方在采集前确定。检测器的 3 px 界限只用于单帧 PnP 筛图，不是外参验收限值。输出矩阵使用 `A_from_B` 方向（把 B 系坐标映到 A 系），平移单位米、相机系为 RGB optical。
+`MAX_MM`、`MAX_DEG`、`MAX_PX` 由使用方在采集前确定。检测器的 3 px 界限只用于单帧 PnP 筛图，不是外参验收限值。输出 `mount_from_color` 按相机角色索引，父坐标系见 `kinematics.mount_frames`。矩阵把 RGB optical 坐标变换到父坐标系，平移单位米。
 
 ### 方块为什么有用
 
@@ -44,4 +56,4 @@ python3.12 -m venv .venv
 .venv/bin/python -B tests/test_pipeline.py
 ```
 
-测试用合成已知变换，检查三路外参、留出、独立验收，并验证批次重复、漏样、URDF 被改、配对时戳不合格时会拒绝。许可证：[MIT](LICENSE)。
+测试用六轴与七轴两种合成已知变换，检查三路外参、留出、独立验收，并验证批次重复、漏样、URDF 被改、配对时戳不合格时会拒绝。许可证：[MIT](LICENSE)。
